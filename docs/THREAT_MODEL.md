@@ -34,7 +34,7 @@ Tests: A1, A3, A4, A5 in `tests/test_verifier.py`; A5-A7 in the tamper matrix
 | A5 | Rewrite the whole file and rebuild the hash chain | **Not defended** without a seal | An unsealed log verifies as `INTACT` / `NON_AUTHORITATIVE_EVIDENCE`. RFC 3161 does not help: a rewrite just gets a new token with a new time |
 | A6 | Rewrite, then re-seal under the attacker's own key | **Detected only with `--trust-key`** | Unpinned it verifies as `INTACT` / `SELF_SEALED_EVIDENCE` with a warning, never `AUTHORITATIVE_EVIDENCE` |
 | A7 | Rewrite, then strip the seal | **Detected with `--trust-key` or `--require-seal`** | With neither flag: `INTACT` / `NON_AUTHORITATIVE_EVIDENCE` and a warning |
-| **A8** | **Rewrite a session, then have the genuine Archeion seal the rewrite** | **Not defended** | Needs only network access to `POST /seal`. With the Archeion key pinned the rewrite verifies as `INTACT` / `AUTHORITATIVE_EVIDENCE`. Reproduced against the real server (same `session_id`, different chain head, both sealed with the same key) |
+| **A8** | **Rewrite a session, then have the genuine Archeion seal the rewrite** | **Not defended**, unless the verifier holds the original head (`--expect-head`) | Needs only network access to `POST /seal`. With the Archeion key pinned the rewrite verifies as `INTACT` / `AUTHORITATIVE_EVIDENCE`. Reproduced against the real server (same `session_id`, different chain head, both sealed with the same key) |
 
 ### A8 in detail
 
@@ -46,6 +46,10 @@ Tests: A1, A3, A4, A5 in `tests/test_verifier.py`; A5-A7 in the tamper matrix
 
 What helps, and what does not:
 
+- **Detects it:** the auditor or counterparty saves the seal's `session_hash` when the session is sealed, outside
+  the operator's reach, and later runs `sasana verify --expect-head <hash>`. A rewrite ends on a different hash
+  and is `COMPROMISED`. It needs that value to have been saved first, covers one session, and says nothing about
+  events that were never recorded or about a session nobody knew existed.
 - **Helps (operational):** keep Archeion network-isolated from the people being audited; seal at session
   end, not later; retain a copy of the sealed log somewhere the operator cannot edit.
 - **Does not help:** an Archeion-side registry of sealed heads (Archeion is run by the operator, so the

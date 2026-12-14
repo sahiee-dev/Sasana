@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 
 _ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -151,7 +152,7 @@ def _cmd_verify(args: list) -> int:
     if not args:
         print(
             "Usage: sasana verify <session.jsonl> [--json] [--trust-key KEY] "
-            "[--require-seal] [--strict]",
+            "[--require-seal] [--strict] [--expect-head HASH]",
             file=sys.stderr,
         )
         return EXIT_ERROR
@@ -174,6 +175,13 @@ def _cmd_verify(args: list) -> int:
         help="Fail (COMPROMISED) if the session has no CHAIN_SEAL, even without --trust-key.",
     )
     ap.add_argument(
+        "--expect-head",
+        dest="expect_head",
+        default=None,
+        metavar="HASH",
+        help="Fail unless the session ends on this hash: the session_hash you saved from the seal.",
+    )
+    ap.add_argument(
         "--verbose",
         "-v",
         dest="verbose",
@@ -192,6 +200,11 @@ def _cmd_verify(args: list) -> int:
             "ERROR: --strict requires --trust-key (AUTHORITATIVE_EVIDENCE needs a pinned key)",
             file=sys.stderr,
         )
+        return EXIT_ERROR
+
+    head = parsed.expect_head
+    if head is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", head):
+        print("ERROR: --expect-head takes a 64-character hex hash", file=sys.stderr)
         return EXIT_ERROR
 
     from sasana.verifier import ERROR, NO_EVIDENCE, VERIFIER_VERSION, verify
@@ -225,7 +238,12 @@ def _cmd_verify(args: list) -> int:
     except (OSError, ValueError) as e:  # ValueError covers JSONDecodeError and bad UTF-8
         return _load_error(str(e))
 
-    result = verify(events, trusted_seal_pubkey=parsed.trust_key, require_seal=parsed.require_seal)
+    result = verify(
+        events,
+        trusted_seal_pubkey=parsed.trust_key,
+        require_seal=parsed.require_seal,
+        expected_head=head,
+    )
     exit_code = _verify_exit_code(result, parsed.strict)
 
     if parsed.json_out:
@@ -289,6 +307,11 @@ def _cmd_verify(args: list) -> int:
         if parsed.verbose and _ts_check.get("errors"):
             for err in _ts_check["errors"]:
                 print(_dim(f"      {err}"))
+    head_check = result.checks.get("expected_head")
+    if head_check:
+        print(_st("[+] Expected head          ", head_check["status"]))
+        for err in head_check["errors"]:
+            print(_dim(f"      {err}"))
     print()
     for w in result.warnings:
         print(_yellow(f"⚠  {w}"))
@@ -352,6 +375,9 @@ def _cmd_seal(args: list) -> int:
         f.write(sealed)
 
     print(f"Sealed → {out_path}")
+    head = json.loads(sealed.decode().strip().splitlines()[-1])["payload"]["session_hash"]
+    print(f"Head   → {head}")
+    print("Keep this somewhere the operator cannot edit; check it later with: verify --expect-head")
     return 0
 
 

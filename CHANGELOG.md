@@ -3,6 +3,19 @@
 All notable changes to Sasana are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `sasana verify --expect-head <hash>` (Python and Rust, and `verify(..., expected_head=)`): fail unless the
+  session ends on the hash you saved from its seal. This detects a rewrite that the genuine Archeion was made to
+  seal (threat A8), provided the value was saved somewhere the operator cannot edit. `sasana seal` now prints it.
+
+### Fixed
+
+- The Rust verifier accepted a log made of two merged sessions as `INTACT`; it is now `COMPROMISED`, as in the
+  Python verifier.
+
 ## [2.0.2] — 2026-10-11
 
 Patch release: a command-line argument bug that could silently remove a key pin. **No change to verdicts**
