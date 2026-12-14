@@ -242,6 +242,16 @@ controlled by a party independent of the operator.** Against everyone who cannot
 guarantees in the table above hold. A seal also says nothing about whether the recorded events are
 true. Catching an operator's rewrite needs an external witness the operator does not control; that is
 design work, not a feature ([`docs/design/witness-anchoring.md`](docs/design/witness-anchoring.md)).
+**If you are the one being asked to trust the log**, save the seal's `session_hash` when the session is
+sealed (`sasana seal` prints it as `Head`) and keep it where the operator cannot edit it. Later:
+
+```bash
+sasana verify session.jsonl --trust-key <archeion-pubkey> --expect-head <saved-hash>
+```
+
+A rewrite ends on a different hash and is `COMPROMISED`, even if the genuine Archeion sealed it. This
+works only for a value you saved beforehand, one session at a time.
+
 Full list of what is and is not defended: [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
 
 Version 1.0.0 and 1.1.0 treated any valid seal as `AUTHORITATIVE_EVIDENCE` and accepted a

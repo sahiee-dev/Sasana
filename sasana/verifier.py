@@ -568,11 +568,23 @@ def _error_result(errors: list, session_id: Optional[str] = None, **flags) -> Ve
     )
 
 
+def _check_expected_head(sorted_events: list, expected_head: str) -> dict:
+    """The last non-seal event must be the one the caller saved. The hash chain check has already
+    recomputed event_hash; the seal's own session_hash field is not consulted."""
+    body = [e for e in sorted_events if e.get("event_type") != "CHAIN_SEAL"]
+    head = body[-1].get("event_hash") if body else None
+    if head == expected_head.lower():
+        return {"status": "PASS", "errors": []}
+    error = f"head mismatch: expected {expected_head[:16]}…, log ends at {str(head)[:16]}…"
+    return {"status": "FAIL", "errors": [error]}
+
+
 def verify(
     events: list,
     signatures_valid: bool = False,
     trusted_seal_pubkey: Optional[str] = None,
     require_seal: bool = False,
+    expected_head: Optional[str] = None,
 ) -> VerifyResult:
     """
     Run the full verification pipeline on a list of events.
@@ -587,6 +599,10 @@ def verify(
         SELF_SEALED_EVIDENCE: the verifier cannot tell Archeion from an attacker.
     require_seal: demand a CHAIN_SEAL even when no key is pinned. Missing → COMPROMISED.
 
+    expected_head: the session head (the seal's session_hash) the caller saved earlier. The log
+        must end on exactly that event, else COMPROMISED. Because the caller holds the value, this
+        catches a rewrite that the genuine Archeion was made to seal (threat A8).
+
     Fails closed: input that is not a list of event objects, or any unexpected exception,
     yields status ERROR (never a traceback, never INTACT).
     """
@@ -598,7 +614,9 @@ def verify(
     if canon_error:
         return _error_result([canon_error], session_id=events[0].get("session_id"), **flags)
     try:
-        return _verify(events, signatures_valid, trusted_seal_pubkey, require_seal, canon)
+        return _verify(
+            events, signatures_valid, trusted_seal_pubkey, require_seal, canon, expected_head
+        )
     except Exception as exc:  # pragma: no cover - defensive: a verifier must never crash open
         return _error_result(
             [f"internal verifier error ({type(exc).__name__}): {exc}"],
@@ -613,6 +631,7 @@ def _verify(
     trusted_seal_pubkey: Optional[str],
     require_seal: bool,
     canon: str,
+    expected_head: Optional[str] = None,
 ) -> VerifyResult:
     pinned = trusted_seal_pubkey is not None
     session_id = events[0].get("session_id")
@@ -666,6 +685,9 @@ def _verify(
         "rfc3161_timestamp": c7,
     }
 
+    if expected_head is not None:  # "" must fail, not switch the check off
+        checks["expected_head"] = _check_expected_head(sorted_events, expected_head)
+
     warnings: list = []
     seal_present = bool(c5.get("seal_present"))
     if seal_present and not pinned:
@@ -683,6 +705,7 @@ def _verify(
 
     # RFC 3161 failure is informational — does not cause COMPROMISED on its own.
     all_errors = c2["errors"] + c3["errors"] + c4["errors"] + c5["errors"] + c6["errors"]
+    all_errors += checks.get("expected_head", _skipped)["errors"]
     common = dict(
         session_id=session_id,
         event_count=len(events),

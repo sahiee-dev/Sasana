@@ -521,7 +521,12 @@ struct VerifyResult {
 // Core verifier
 // ---------------------------------------------------------------------------
 
-fn verify_file(path: &str, trusted_pubkey: Option<&str>, require_seal: bool) -> VerifyResult {
+fn verify_file(
+    path: &str,
+    trusted_pubkey: Option<&str>,
+    require_seal: bool,
+    expected_head: Option<&str>,
+) -> VerifyResult {
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) => {
@@ -549,13 +554,14 @@ fn verify_file(path: &str, trusted_pubkey: Option<&str>, require_seal: bool) -> 
             }
         }
     }
-    verify_events(&raw_events, trusted_pubkey, require_seal)
+    verify_events(&raw_events, trusted_pubkey, require_seal, expected_head)
 }
 
 fn verify_events(
     raw_events: &[Map<String, Value>],
     trusted_pubkey: Option<&str>,
     require_seal: bool,
+    expected_head: Option<&str>,
 ) -> VerifyResult {
     if raw_events.is_empty() {
         return error_result("File is empty or contains no JSON objects".to_string(), trusted_pubkey, require_seal);
@@ -657,6 +663,14 @@ fn verify_events(
     if first_type != "SESSION_START" {
         errors.push(format!("First event is '{}', expected SESSION_START", first_type));
     }
+    // One log is one session; a second SESSION_START means logs were merged.
+    let start_count = raw_events
+        .iter()
+        .filter(|e| e.get("event_type").and_then(Value::as_str) == Some("SESSION_START"))
+        .count();
+    if start_count > 1 {
+        errors.push(format!("Expected 1 SESSION_START, found {}", start_count));
+    }
 
     // A server-sealed session ends: … SESSION_END → CHAIN_SEAL
     // Accept CHAIN_SEAL as last when SESSION_END is also present.
@@ -675,6 +689,23 @@ fn verify_events(
     errors.extend(seal.errors);
     let (all_signed, signature_errors) = verify_session_signatures(raw_events);
     errors.extend(signature_errors);
+    // The last non-seal event must be the one the caller saved (catches A8). The seal's own
+    // session_hash field is not consulted.
+    if let Some(expected) = expected_head {
+        let head = raw_events
+            .iter()
+            .rev()
+            .find(|e| e.get("event_type").and_then(Value::as_str) != Some("CHAIN_SEAL"))
+            .and_then(|e| e.get("event_hash").and_then(Value::as_str))
+            .unwrap_or("");
+        if head != expected.to_ascii_lowercase() {
+            errors.push(format!(
+                "head mismatch: expected {}…, log ends at {}…",
+                expected.chars().take(16).collect::<String>(),
+                head.chars().take(16).collect::<String>()
+            ));
+        }
+    }
     let seal_trusted = seal.trusted && errors.is_empty();
 
     let mut warnings: Vec<String> = Vec::new();
@@ -835,6 +866,7 @@ fn usage() {
     eprintln!("  sasana verify <session.jsonl> --json                  JSON output");
     eprintln!("  sasana verify <session.jsonl> --trust-key BASE64      Pin Archeion pubkey (needed for AUTHORITATIVE)");
     eprintln!("  sasana verify <session.jsonl> --require-seal          Missing CHAIN_SEAL is COMPROMISED");
+    eprintln!("  sasana verify <session.jsonl> --expect-head HASH      Fail unless the session ends on HASH");
     eprintln!("  sasana verify <session.jsonl> --trust-key K --strict  Exit 4 unless AUTHORITATIVE_EVIDENCE");
     eprintln!();
     eprintln!("EXIT CODES:");
@@ -878,6 +910,7 @@ fn main() {
             let mut require_seal = false;
             let mut strict = false;
             let mut trusted_pubkey: Option<String> = None;
+            let mut expected_head: Option<String> = None;
             let mut i = 0;
             // Unknown flags are an error: silently ignoring e.g. `--trust_key` would drop a
             // security control while still printing a verdict.
@@ -891,6 +924,15 @@ fn main() {
                         match rest.get(i) {
                             Some(v) if !v.starts_with("--") => trusted_pubkey = Some(v.clone()),
                             _ => usage_error("--trust-key requires a base64 public key"),
+                        }
+                    }
+                    "--expect-head" => {
+                        i += 1;
+                        match rest.get(i) {
+                            Some(v) if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) => {
+                                expected_head = Some(v.clone())
+                            }
+                            _ => usage_error("--expect-head takes a 64-character hex hash"),
                         }
                     }
                     flag if flag.starts_with("--") => {
@@ -912,7 +954,7 @@ fn main() {
             if strict && trusted_pubkey.is_none() {
                 usage_error("--strict requires --trust-key (AUTHORITATIVE_EVIDENCE needs a pinned key)");
             }
-            let result = verify_file(path, trusted_pubkey.as_deref(), require_seal);
+            let result = verify_file(path, trusted_pubkey.as_deref(), require_seal, expected_head.as_deref());
             let exit_code = exit_code_for(&result, strict);
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&result).unwrap());
@@ -1077,7 +1119,7 @@ mod tests {
     }
 
     fn run(evs: &[Ev], pin: Option<&str>, require: bool) -> VerifyResult {
-        verify_events(evs, pin, require)
+        verify_events(evs, pin, require, None)
     }
 
     #[test]
@@ -1090,6 +1132,19 @@ mod tests {
         let r = run(&evs, Some(&pk), false);
         assert_eq!((r.status.as_str(), r.evidence_class.as_str()), ("INTACT", "AUTHORITATIVE_EVIDENCE"));
         assert!(r.seal_trusted);
+    }
+
+    #[test]
+    fn two_sessions_merged_into_one_chain_are_compromised() {
+        let mut evs = base_session();
+        for mut e in base_session() {
+            e.insert("seq".into(), json!(evs.len() as i64 + 1));
+            evs.push(e);
+        }
+        rechain(&mut evs);
+        let r = run(&evs, None, false);
+        assert_eq!((r.status.as_str(), r.evidence_class.as_str()), ("COMPROMISED", "NO_EVIDENCE"));
+        assert!(r.errors.iter().any(|e| e == "Expected 1 SESSION_START, found 2"), "{:?}", r.errors);
     }
 
     #[test]
@@ -1361,12 +1416,12 @@ mod tests {
         assert!(files.len() >= 8);
         for (name, meta) in files {
             let path = format!("{}/{}", dir, name);
-            let r = verify_file(&path, None, false);
+            let r = verify_file(&path, None, false, None);
             assert_eq!(r.status, "INTACT", "{}: {:?}", name, r.errors);
             assert_eq!(r.canonicalization, "legacy", "{}", name);
             assert_eq!(r.evidence_class, meta["unpinned"]["evidence_class"].as_str().unwrap(), "{}", name);
             if let Some(pk) = meta["archeion_pubkey"].as_str() {
-                let r = verify_file(&path, Some(pk), false);
+                let r = verify_file(&path, Some(pk), false, None);
                 assert_eq!((r.status.as_str(), r.evidence_class.as_str()), ("INTACT", "AUTHORITATIVE_EVIDENCE"), "{}", name);
             }
         }
